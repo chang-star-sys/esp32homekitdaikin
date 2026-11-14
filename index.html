@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>给大金中央空调装一个本地大脑：ESP32 经 F1/F2 接入 HomeKit</title>
+<style>
+  :root{ --bg:#F5F5F7; --ink:#1D1D1F; --sub:#6E6E73; --blue:#0071E3; --card:#FFFFFF; --line:#E5E5EA; }
+  *{ box-sizing:border-box; }
+  body{ margin:0; background:var(--bg); color:var(--ink);
+        font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+        font-size:16px; line-height:1.75; }
+  .wrap{ max-width:760px; margin:0 auto; padding:0 20px 80px; }
+  header{ padding:64px 0 8px; }
+  .kicker{ color:var(--blue); font-size:14px; font-weight:600; letter-spacing:.08em; }
+  h1{ font-size:34px; line-height:1.3; margin:14px 0 10px; font-weight:700; }
+  .lede{ color:var(--sub); font-size:17px; margin:0; }
+  section{ margin-top:44px; }
+  h2{ font-size:22px; margin:0 0 14px; font-weight:700; }
+  h3{ font-size:17px; margin:22px 0 8px; }
+  p{ margin:10px 0; }
+  .card{ background:var(--card); border-radius:18px; padding:22px 24px; margin:16px 0; }
+  .card p:first-child{ margin-top:0; } .card p:last-child{ margin-bottom:0; }
+  table{ width:100%; border-collapse:collapse; font-size:15px; margin:12px 0; }
+  th,td{ text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th{ color:var(--sub); font-weight:600; font-size:13px; }
+  tr:last-child td{ border-bottom:none; }
+  .num{ color:var(--blue); font-weight:700; }
+  .muted{ color:var(--sub); font-size:14px; }
+  .warn{ background:#FFF7E8; border-radius:14px; padding:14px 18px; font-size:15px; }
+  img.board{ width:100%; border-radius:14px; display:block; background:#111; }
+  ul{ margin:8px 0; padding-left:22px; } li{ margin:5px 0; }
+  code{ background:#F0F0F2; border-radius:6px; padding:1px 6px; font-size:14px;
+        font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .files a{ color:var(--blue); text-decoration:none; }
+  .files li{ margin:8px 0; }
+  footer{ margin-top:64px; color:var(--sub); font-size:13px; border-top:1px solid var(--line); padding-top:18px; }
+  .curve td:first-child{ white-space:nowrap; font-weight:600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="kicker">DIY 记录 · 进行中</div>
+  <h1>给大金中央空调装一个本地大脑</h1>
+  <p class="lede">用一块 ESP32，经室内机之间的 F1/F2 系统总线，把一台外机、四台内机的家用多联机整体接入 Apple HomeKit。不走云、不换线控器，先抓包摸清大金私有协议，再谈控制。这是一份边做边记的实录：结论、成本、工艺和全部工程文件都在这一页。</p>
+</header>
+
+<section>
+  <h2>先说清：为什么是 F1/F2，不是 P1/P2</h2>
+  <div class="card">
+    <p>大金室内机上有两组两线接口，长得像、性质完全不同：</p>
+    <table>
+      <tr><th>接口</th><th>是什么</th><th>能干什么</th></tr>
+      <tr><td><b>P1/P2</b></td><td>线控器的局部总线</td><td>一个线控器管一组内机，同组只能同令，不能逐台分开控温</td></tr>
+      <tr><td><b>F1/F2</b></td><td>贯通全屋的系统传送线（DIII-Net）</td><td>按组地址寻址，一个模块就能逐台控制全屋内机</td></tr>
+    </table>
+    <p>目标是「一个模块控全屋」，所以路线锁定 F1/F2。市面上能买到的成品（比如绿米 Aqara 的 VRF 控制器）接的也是这组线，说明书里写得明白：接任意一台内机处即可、要给内机设集控地址。这从侧面印证了路线可行。</p>
+  </div>
+</section>
+
+<section>
+  <h2>查到的硬事实</h2>
+  <div class="card">
+    <ul>
+      <li><b>协议是大金自有的 DIII-Net。</b>官方安装手册只公开系统层：F1/F2 无极性、组地址 1-00～4-15、每组最多 16 台内机、每条线最多 64 组。帧格式、命令字、校验——一概不公开。</li>
+      <li><b>全网没有能向 F1/F2 发控制命令的开源实现。</b>最权威的开源项目 P1P2MQTT 也只做到「电气层支持、协议无资料」，仅留有一份 2023 年的未解码抓包。想 DIY，只能自己抓包建映射。</li>
+      <li><b>校验算法先被解出来了。</b>一份 2014 年论坛老帖贴出的 51 帧 HBS 原始数据，11 年没人解出校验。我用 CRC-8（LSB 先行、反馈常数 0xD9、初值 0x00）全量拟合，51/51 帧吻合，又和另外两处独立来源的代码与抓包交叉验证一致。F1/F2 是否用同一套校验，等自家抓包验证。</li>
+      <li><b>写入没那么简单。</b>从同类 HBS 设备的逆向经验看：从机要先「注册」才被主机认作真控制器，且写入靠状态跃迁触发——这些都会影响抓包时要盯什么。</li>
+      <li><b>家用机型官方支持集中控制。</b>大金中国控制手册确认这类家用多联机可直接设 DIII 组地址、接集控设备，无需适配板。</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <h2>方案架构</h2>
+  <div class="card">
+    <p><b>空调 F1/F2 总线 → MAX22088 收发板 → ATmega328P（Arduino Uno） → ESP32-S3 → HomeKit</b></p>
+    <p>双芯分工：HBS 总线的应答窗口以毫秒计，ATmega 专管总线时序解帧；ESP32-S3 只管 WiFi 和 HomeKit（HomeSpan），互不拖累。固件默认<b>只捕获、不发送</b>（发送开关编译期关闭），先当一台安静的监听器，摸清协议再逐步开放控制。</p>
+    <p class="muted">每台内机先经线控器设好组地址（从 1-00 起顺延），模块才能按组寻址——这是所有集控方案共同的前置条件。</p>
+  </div>
+</section>
+
+<section>
+  <h2>成本账：DIY 和买成品差多少</h2>
+  <div class="card">
+    <table>
+      <tr><th>项目</th><th>金额</th><th>说明</th></tr>
+      <tr><td>PCB 裸板（嘉立创打板 5 片）</td><td class="num">¥22</td><td>用开源工程直接下单</td></tr>
+      <tr><td>全部器件</td><td class="num">约 ¥150</td><td>大头是 MAX22088 一颗约 ¥107，其余阻容二极管几十元</td></tr>
+      <tr><td>Arduino Uno</td><td class="num">几十元</td><td>前端载板</td></tr>
+      <tr><td>锡膏等耗材</td><td class="num">约 ¥20</td><td>针筒锡膏一支用很多次</td></tr>
+      <tr><td><b>DIY 合计</b></td><td class="num"><b>约 ¥200</b></td><td>不含自己的工时</td></tr>
+    </table>
+    <p>两个对照：一开始图省事问了嘉立创全贴片，报价 <b>400 多</b>——比裸板贵近 20 倍，果断改全手焊。成品路线（绿米 VRF 控制器）本体也在 400 上下，但它是 Zigbee 的，进 HomeKit 还要再配它家网关，真实总价更高，且家用 LMX 系列不在其官网兼容名单的点名之列。</p>
+    <p class="muted">顺带一个结论：这块收发板全网没有成品卖，只有开源工程；最接近的成品是国外爱好者邮件订购的组装桥，价格不公开。</p>
+  </div>
+</section>
+
+<section>
+  <h2>这块板</h2>
+  <p>收发板用的是开源作者 scavenrage 的 P1P2 MAX22088 收发板工程（嘉立创 EDA 专业版格式 <code>.epro2</code>），核心是一颗 MAX22088 HBS 收发芯片，外围是总线侧的整流、保护与滤波。BOM 与贴片坐标已从工程文件导出（见附件），31 个器件，位号与坐标一一对应。</p>
+  <img class="board" src="files/p1p2_board_preview.webp" alt="P1P2 MAX22088 收发板 PCB 预览">
+  <p class="muted">打开方式：<code>.epro2</code> 是嘉立创 EDA <b>专业版</b>格式，标准版和下单助手都打不开；装专业版（免费）或用网页版专业版导入即可，打开后可一键下单打板。</p>
+  <div class="warn">这块板没有逻辑隔离：接总线调试时，Uno/电脑用充电宝或电池供电的笔记本供电，不要接台式机或接地电源，避免地环路。接线前先断空调空开。</div>
+</section>
+
+<section>
+  <h2>焊接：一台带曲线的加热台搞定贴片</h2>
+  <div class="card">
+    <p>工具是 Miniware MHP50 加热台（自带温控曲线）＋维修佬 XGSP50 针筒锡膏（有铅 Sn63/Pb37、熔点 183°C、20–38µm 细粉——0.5mm 脚距的 TQFN 必须用细粉）。曲线照这个填：</p>
+    <table class="curve">
+      <tr><td>升温</td><td>室温 → 150°C，约 2°C/s（太快会飞溅出锡珠）</td></tr>
+      <tr><td>保温</td><td>150–170°C 保持 60–90 秒，活化助焊剂、整板均温，芯片底部焊盘靠这段</td></tr>
+      <tr><td>回流</td><td>峰值 235°C，183°C 以上停留 45–60 秒，焊点全亮后再多 5 秒</td></tr>
+      <tr><td>冷却</td><td>自然降温，100°C 以下再动板子</td></tr>
+    </table>
+    <p>顺序：点锡膏 → 摆件（小件先，U1 对好 1 脚）→ 回流 → 烙铁补焊直插件（电解电容、二极管、端子、排针）→ 放大镜查连锡 → 万用表量电源不短路 → 再接 Uno。打板一次 5 片，第一片先空跑曲线练手。</p>
+  </div>
+</section>
+
+<section>
+  <h2>计划：两段走，带止损</h2>
+  <div class="card">
+    <table>
+      <tr><th>阶段</th><th>做什么</th></tr>
+      <tr><td>0 备料</td><td>打板、买料、写固件（已完成：两份固件均已真编译通过）</td></tr>
+      <tr><td>1 挂机设址</td><td>前端并到任意内机 F1/F2，逐台线控器设组地址</td></tr>
+      <tr><td>2 只听不说</td><td>抓三类包：上电窗口、逐台动作差分、静默基线；先验 CRC 是否同源，专盯「集控设备如何被认出」的注册段</td></tr>
+      <tr><td>3 决策点</td><td>帧有规律 → 继续自研；抓 2–3 轮无规律或帧带滚动特征 → 止损，转网关路线</td></tr>
+      <tr><td>4/5 控制与接入</td><td>逐项验证发帧控制，最后接 HomeSpan 上 HomeKit</td></tr>
+    </table>
+    <p class="muted">止损的备选路线是官方 DIII-Net 适配器（如 DTA116A51，寄存器全公开）＋ ESP32 做 Modbus 客户端——贵一些，但不用逆向协议。</p>
+  </div>
+</section>
+
+<section>
+  <h2>文件附件</h2>
+  <div class="card">
+    <ul class="files">
+      <li><a href="files/P1P2_PCB.epro2">P1P2_PCB.epro2</a> — 收发板 PCB 工程（嘉立创 EDA 专业版）</li>
+      <li><a href="files/P1P2_Schematic.epro2">P1P2_Schematic.epro2</a> — 配套原理图工程</li>
+      <li><a href="files/BOM_buy.csv">BOM_buy.csv</a> — 采购版 BOM（含建议购买量）</li>
+      <li><a href="files/BOM_JLC.csv">BOM_JLC.csv</a> — 贴片下单版 BOM</li>
+      <li><a href="files/CPL_JLC.csv">CPL_JLC.csv</a> — 贴片坐标文件</li>
+      <li><a href="files/firmware.zip">firmware.zip</a> — 两份固件（ATmega 抓包固件＋ESP32-S3 HomeKit 桥，房间名为占位）</li>
+      <li><a href="files/PLAN.md">PLAN.md</a> — 实施计划全文</li>
+      <li><a href="files/field-procedure.md">field-procedure.md</a> — 现场操作单（接线、设组地址按键步骤、抓包脚本）</li>
+      <li><a href="files/assembly-reflow.md">assembly-reflow.md</a> — 手工回流备忘（曲线与顺序）</li>
+      <li><a href="files/pcb-order-scavenrage.md">pcb-order-scavenrage.md</a> — 打板下单与接线说明</li>
+      <li><a href="files/references.md">references.md</a> — 参考资料分级（含 CRC 解法与出处）</li>
+      <li><a href="files/Daikin_P1P2_Uno_HAT_v2.pdf">Daikin_P1P2_Uno_HAT_v2.pdf</a> — P1P2MQTT 的 Uno HAT v2 电路图（参考）</li>
+    </ul>
+    <p class="muted">工程与固件源自开源社区（scavenrage、P1P2MQTT 等），各自遵循原许可证；本文为个人 DIY 记录。</p>
+  </div>
+</section>
+
+<footer>
+  个人 DIY 记录，与大金官方无关。涉及强电与空调总线的操作请断电进行，后果自负。<br>
+  2026 年 11 月 · 持续更新
+</footer>
+
+</div>
+</body>
+</html>
